@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "slipway"
+abstract: "Slipway — the estate's Android build/sign/verify/install/release MCP server: builds the Owner's own apps from their own trees, verifies and installs them, certifies publish readiness by executing the publish skills' gate batteries, and prepares Owner-stamped release bundles. Modern MCP era only (2026-07-28)."
+authors:
+  - name: "Qompass AI"
+version: 0.2.0
+date-released: 2026-12-08
+repository-code: "https://github.com/Qompass/slipway"
+license: Apache-2.0
