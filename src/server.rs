@@ -13,14 +13,16 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
+    ServerCapabilities, Tool, ToolAnnotations,
 };
 use rmcp::{ErrorData as McpError, RoleServer, ServiceExt};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::app;
 use crate::client;
 use crate::config::Config;
 use crate::model::Failure;
@@ -84,7 +86,7 @@ fn tool(
 }
 
 fn tool_list() -> Vec<Tool> {
-    vec![
+    let mut tools = vec![
         // ---- read class ----
         tool(
             "slipway_status",
@@ -293,7 +295,16 @@ fn tool_list() -> Vec<Tool> {
             false,
             false,
         ),
-    ]
+    ];
+    // The MCP Apps link: slipway_status's definition carries
+    // the certification-dashboard resource URI (SEP-1865
+    // Resource Discovery). The tool's results do not change.
+    for t in &mut tools {
+        if t.name.as_ref() == "slipway_status" {
+            t.meta = Some(app::tool_ui_meta());
+        }
+    }
+    tools
 }
 
 fn ok_json(value: Value) -> CallToolResult {
@@ -358,7 +369,14 @@ impl ServerHandler for SlipwayServer {
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2026_07_28;
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        info.capabilities = capabilities;
         info.server_info = server_info;
         info
     }
@@ -376,6 +394,50 @@ impl ServerHandler for SlipwayServer {
             tools: (*self.tool_list).clone(),
             ..Default::default()
         })
+    }
+
+    async fn list_resources(
+        &self,
+        _params: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult {
+            resources: vec![app::dashboard_resource()],
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
+        if request.uri != app::DASHBOARD_URI {
+            return Err(McpError::invalid_params(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        let config = self.config.clone();
+        let outcome = tokio::task::spawn_blocking(move || app::render_dashboard(&config)).await;
+        match outcome {
+            Ok(Ok(html)) => {
+                Ok(
+                    ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                        uri: app::DASHBOARD_URI.to_string(),
+                        mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                        text: html,
+                        meta: Some(app::resource_ui_meta()),
+                    }])
+                    .into(),
+                )
+            }
+            Ok(Err(failure)) => Err(McpError::internal_error(failure.message, None)),
+            Err(join) => Err(McpError::internal_error(
+                format!("render task failed: {join}"),
+                None,
+            )),
+        }
     }
 
     async fn call_tool(

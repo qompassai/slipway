@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod android;
+pub mod app;
 pub mod artifact;
 pub mod certify;
 pub mod client;

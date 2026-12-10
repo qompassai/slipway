@@ -20,8 +20,8 @@
 //!   is discover-only (WS1 refusal battery: all versions -32022)
 //! - unknown methods → `-32601`, answered here so the message text
 //!   matches the baseline exactly; only `server/discover`, `ping`,
-//!   `tools/list`, and shape-validated `tools/call` frames are
-//!   forwarded to the SDK
+//!   `tools/list`, `resources/list`, and shape-validated
+//!   `tools/call` / `resources/read` frames are forwarded to the SDK
 //! - notifications (no `id`) are dropped silently, as before
 //!
 //! Forwarded frames pass through byte-for-byte except that a missing
@@ -175,7 +175,13 @@ fn classify(line: &[u8]) -> Action {
             // initialize frame is a legacy contact.
             Action::Respond(unsupported_version_frame(id, requested))
         }
-        "server/discover" | "ping" | "tools/list" => Action::Forward(normalize_params(value)),
+        "server/discover" | "ping" | "tools/list" | "resources/list" => {
+            Action::Forward(normalize_params(value))
+        }
+        "resources/read" => match validate_read(object) {
+            Ok(()) => Action::Forward(value),
+            Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
+        },
         "tools/call" => match validate_call(object) {
             Ok(()) => Action::Forward(value),
             Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
@@ -196,6 +202,20 @@ fn normalize_params(mut value: Value) -> Value {
         }
     }
     value
+}
+
+/// Shape-check a `resources/read` frame: the baseline contract
+/// is a string `uri` in an object `params`. A well-shaped read
+/// is forwarded; the server handler owns the unknown-URI
+/// refusal.
+fn validate_read(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(params) = object.get("params").filter(|p| p.is_object()) else {
+        return Err("resources/read requires a uri".to_string());
+    };
+    match params.get("uri") {
+        Some(Value::String(_)) => Ok(()),
+        _ => Err("resources/read requires a uri".to_string()),
+    }
 }
 
 /// Shape-check a `tools/call` frame against the baseline's params
@@ -441,7 +461,7 @@ mod tests {
 
     #[test]
     fn unknown_methods_are_method_not_found() {
-        match classify_str("{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"resources/list\"}") {
+        match classify_str("{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"bogus/method\"}") {
             Action::Respond(f) => {
                 assert_eq!(f["error"]["code"], METHOD_NOT_FOUND);
                 assert_eq!(f["error"]["message"], "method not found");
@@ -477,12 +497,40 @@ mod tests {
     }
 
     #[test]
+    fn read_without_uri_is_refused_at_the_guard() {
+        for frame in [
+            "{\"id\":1,\"method\":\"resources/read\"}",
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":42}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS);
+                    assert_eq!(f["error"]["message"], "resources/read requires a uri");
+                }
+                other => panic!("expected respond for {frame}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn valid_modern_frames_forward() {
         for frame in [
             "{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{}}}",
             "{\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{}}}",
             "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"slipway_status\",\"arguments\":{},\"_meta\":{}}}",
             "{\"id\":4,\"method\":\"ping\"}",
+        ] {
+            match classify_str(frame) {
+                Action::Forward(_) => {}
+                other => panic!("expected forward for {frame}, got {other:?}"),
+            }
+        }
+        // Resources: list forwards (params normalized), a
+        // well-shaped read forwards untouched.
+        for frame in [
+            "{\"id\":5,\"method\":\"resources/list\",\"params\":{\"_meta\":{}}}",
+            "{\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://slipway/certification-dashboard\"}}",
         ] {
             match classify_str(frame) {
                 Action::Forward(_) => {}
