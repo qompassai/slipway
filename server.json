@@ -1,39 +1,44 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "ai.qompass/slipway",
-  "title": "Slipway",
-  "description": "Android build/sign/verify/install/release MCP server with measured certification gates.",
-  "version": "0.2.0",
-  "websiteUrl": "https://qompass.ai/solutions/slipway/",
-  "repository": {
-    "url": "https://github.com/qompassai/slipway",
-    "source": "github"
-  },
-  "packages": [
-    {
-      "registryType": "cargo",
-      "identifier": "slipway-mcp",
-      "version": "0.2.0",
-      "transport": {
-        "type": "stdio"
-      }
-    }
-  ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "ai.qompass/identity": {
-        "publisher": "Qompass AI",
         "about": "https://qompass.ai/about",
-        "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
         "contact": "mailto:map@qompass.ai",
-        "githubOrganization": "https://github.com/qompassai",
-        "githubMaintainer": "https://github.com/PhaedrusFlow",
-        "gitlabMaintainer": "https://gitlab.com/PhaedrusFlow",
         "cratesIoMaintainer": "https://crates.io/users/PhaedrusFlow",
+        "githubMaintainer": "https://github.com/PhaedrusFlow",
+        "githubOrganization": "https://github.com/qompassai",
+        "gitlabMaintainer": "https://gitlab.com/PhaedrusFlow",
         "huggingFace": "https://huggingface.co/qompass",
+        "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
         "orcid": "https://orcid.org/0000-0002-0302-4812",
+        "publisher": "Qompass AI",
         "zenodoCommunity": "https://zenodo.org/communities/qompassai"
+      },
+      "ai.qompass/slipway/generated-from": {
+        "date": "2026-12-10",
+        "generator": "gunsmith 0.2.0",
+        "sourceCommit": "a06fc3d"
       }
     }
-  }
+  },
+  "description": "Android build/sign/verify/install/release MCP server with measured certification gates.",
+  "name": "ai.qompass/slipway",
+  "packages": [
+    {
+      "identifier": "slipway-mcp",
+      "registryType": "cargo",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.2.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/qompassai/slipway"
+  },
+  "title": "Slipway",
+  "version": "0.2.0",
+  "websiteUrl": "https://qompass.ai/solutions/slipway/"
 }
