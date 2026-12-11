@@ -16,9 +16,9 @@
         "zenodoCommunity": "https://zenodo.org/communities/qompassai"
       },
       "ai.qompass/slipway/generated-from": {
-        "date": "2026-12-10",
+        "date": "2026-12-11",
         "generator": "gunsmith 0.2.0",
-        "sourceCommit": "a06fc3d"
+        "sourceCommit": "e0cdca3"
       }
     }
   },
