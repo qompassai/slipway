@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "slipway": {
+      "command": "/opt/slipway/bin/slipway",
+      "args": [
+        "--config",
+        "/opt/slipway/config/config.toml"
+      ]
+    }
+  }
+}
