@@ -22,6 +22,12 @@
 //!   matches the baseline exactly; only `server/discover`, `ping`,
 //!   `tools/list`, `resources/list`, and shape-validated
 //!   `tools/call` / `resources/read` frames are forwarded to the SDK
+//! - the Tasks extension's lifecycle methods (`tasks/get`,
+//!   `tasks/update`, `tasks/cancel`, SEP-2663) are forwarded
+//!   shape-validated like `tools/call`: the extension is part of
+//!   the modern era this guard protects, and a task frame the
+//!   guard refused would make the server's advertised tasks
+//!   capability unreachable
 //! - notifications (no `id`) are dropped silently, as before
 //!
 //! Forwarded frames pass through byte-for-byte except that a missing
@@ -186,6 +192,10 @@ fn classify(line: &[u8]) -> Action {
             Ok(()) => Action::Forward(value),
             Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
         },
+        "tasks/get" | "tasks/update" | "tasks/cancel" => match validate_task(object) {
+            Ok(()) => Action::Forward(value),
+            Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
+        },
         _ => Action::Respond(error_frame(id, METHOD_NOT_FOUND, "method not found")),
     }
 }
@@ -235,6 +245,21 @@ fn validate_call(object: &serde_json::Map<String, Value>) -> Result<(), String> 
         return Err("arguments must be a JSON object".to_string());
     }
     Ok(())
+}
+
+/// Shape-check a Tasks lifecycle frame: an object `params`
+/// carrying a non-empty string `taskId`. The handler owns
+/// the unknown-id refusal; the guard owns the shape, so a
+/// malformed frame gets the baseline's `-32602` here instead
+/// of dying inside the SDK's typed parser.
+fn validate_task(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(params) = object.get("params").filter(|p| p.is_object()) else {
+        return Err("tasks request requires a taskId".to_string());
+    };
+    match params.get("taskId").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => Ok(()),
+        _ => Err("tasks request requires a taskId".to_string()),
+    }
 }
 
 async fn write_frame(stdout: &SharedStdout, frame: &Value) {
@@ -456,6 +481,37 @@ mod tests {
                 assert_eq!(f["error"]["code"], UNSUPPORTED_PROTOCOL_VERSION);
             }
             other => panic!("expected respond, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn task_lifecycle_frames_forward_when_well_shaped() {
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let frame = format!(
+                "{{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{{\"taskId\":\"task-abc\"}}}}"
+            );
+            match classify_str(&frame) {
+                Action::Forward(f) => assert_eq!(f["method"], method),
+                other => panic!("expected forward for {method}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_task_frames_get_baseline_params_errors() {
+        for frame in [
+            "{\"id\":1,\"method\":\"tasks/get\",\"params\":{}}",
+            "{\"id\":1,\"method\":\"tasks/cancel\"}",
+            "{\"id\":1,\"method\":\"tasks/update\",\"params\":{\"taskId\":\"\"}}",
+            "{\"id\":1,\"method\":\"tasks/get\",\"params\":{\"taskId\":7}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS);
+                    assert_eq!(f["error"]["message"], "tasks request requires a taskId");
+                }
+                other => panic!("expected respond for {frame}, got {other:?}"),
+            }
         }
     }
 

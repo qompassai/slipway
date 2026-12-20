@@ -6,17 +6,22 @@
 //! answering -32602 and domain refusals as typed `is_error`
 //! results. Synchronous tools dispatch on `spawn_blocking`;
 //! `slipway_drive_app` (the D-121 client half) is awaited inline
-//! because it is itself async.
+//! because it is itself async. The one task-capable tool
+//! (`slipway_build`, SEP-2663 — see `crate::tasks`) branches
+//! before dispatch for clients that declare the Tasks
+//! extension: preflight, create the handle, run the build on
+//! a worker thread with the task's cancel/progress hooks.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
-    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, ExtensionCapabilities, GetTaskParams, GetTaskResult, Implementation,
+    InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-    ServerCapabilities, Tool, ToolAnnotations,
+    ServerCapabilities, TaskPayload, Tool, ToolAnnotations, UpdateTaskParams,
 };
 use rmcp::{ErrorData as McpError, RoleServer, ServiceExt};
 use serde_json::{Map, Value, json};
@@ -324,10 +329,35 @@ fn err_json(failure: &Failure) -> CallToolResult {
     result
 }
 
+/// Convert a finished build's tool result to its terminal
+/// task payload: an executed call completes with its wire
+/// result inlined — the same `CallToolResult` the
+/// synchronous call returned, `isError` envelope included,
+/// because slipway's domain failures ARE results on this
+/// surface, not protocol errors. The `failed` payload is
+/// reserved for runs that never landed an outcome (the
+/// store's working deadline).
+fn result_to_task_payload(result: CallToolResult) -> TaskPayload {
+    let value = serde_json::to_value(&result).expect("a CallToolResult serializes");
+    match value {
+        Value::Object(object) => TaskPayload::Completed { result: object },
+        // Unreachable by construction (a CallToolResult
+        // always serializes to an object); -32603 is
+        // JSON-RPC internal error.
+        _ => TaskPayload::Failed {
+            error: crate::tasks::error_object(-32603, "the tool returned a non-object result"),
+        },
+    }
+}
+
 #[derive(Clone)]
 pub struct SlipwayServer {
     config: Arc<Config>,
     tool_list: Arc<Vec<Tool>>,
+    /// The Tasks extension's task store (SEP-2663):
+    /// `tasks/get` polls it, `tasks/cancel` trips its flags,
+    /// and it never waits on a running build.
+    tasks: Arc<crate::tasks::TaskStore>,
 }
 
 impl SlipwayServer {
@@ -335,7 +365,92 @@ impl SlipwayServer {
         Self {
             config: Arc::new(config),
             tool_list: Arc::new(tool_list()),
+            tasks: Arc::new(crate::tasks::TaskStore::new()),
         }
+    }
+
+    /// The task-mode `tools/call` for `slipway_build`:
+    /// preflight, create the task, release it to a worker,
+    /// and answer with the `CreateTaskResult` seed state.
+    ///
+    /// Refusal parity: the preflight refusals the
+    /// synchronous dispatch produces for a build call
+    /// (missing/unknown project, no build command
+    /// configured) are produced here first, synchronously,
+    /// shaped exactly as the sync path shapes them — a task
+    /// is only created for a call that would execute.
+    fn call_build_as_task(&self, args: Value) -> Result<CallToolResponse, McpError> {
+        let Some(project_id) = args.get("project").and_then(Value::as_str) else {
+            return Err(McpError::invalid_params(
+                "missing string argument: project",
+                None,
+            ));
+        };
+        let project = match self.config.project(project_id) {
+            Ok(project) => project,
+            Err(failure) if failure.is_params => {
+                return Err(McpError::invalid_params(failure.message, None));
+            }
+            Err(failure) => return Ok(err_json(&failure).into()),
+        };
+        if project.build_command.is_empty() {
+            return Ok(err_json(&Failure::domain(
+                "build_unconfigured",
+                format!("project {} has no build command configured", project.id),
+            ))
+            .into());
+        }
+        let task = match self.tasks.create() {
+            Ok(task) => task,
+            Err(crate::tasks::TaskStoreFull) => {
+                return Err(McpError::internal_error(
+                    format!(
+                        "slipway task store is full ({} records); \
+                         retry after a terminal task expires",
+                        crate::tasks::TASKS_MAX
+                    ),
+                    None,
+                ));
+            }
+        };
+        let task_id = task.task_id.clone();
+        self.spawn_build_worker(task_id, args);
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+    }
+
+    /// Execute one released build task on a worker thread:
+    /// the ordinary dispatch, hooked to the task's cancel
+    /// flag and progress line, with the outcome landed in
+    /// the task store as the task's terminal state. A build
+    /// the runner killed on the flag lands `cancelled`, not
+    /// a failure payload — the distinction is the client's
+    /// own act, recorded in the receipt log as well.
+    fn spawn_build_worker(&self, task_id: String, args: Value) {
+        let config = Arc::clone(&self.config);
+        let store = Arc::clone(&self.tasks);
+        std::thread::spawn(move || {
+            if !store.begin_execution(&task_id) {
+                return;
+            }
+            let Some(cancel) = store.cancel_flag(&task_id) else {
+                return;
+            };
+            let progress_store = Arc::clone(&store);
+            let progress_id = task_id.clone();
+            let hooks = tools::BuildHooks {
+                cancel,
+                progress: Arc::new(move |line| {
+                    progress_store.set_progress(&progress_id, line);
+                }),
+            };
+            let result = tools::dispatch_hooked(&config, "slipway_build", &args, Some(&hooks));
+            let payload = match result {
+                Err(failure) if failure.code == "build_cancelled" => TaskPayload::Cancelled,
+                Ok(value) => result_to_task_payload(ok_json(value)),
+                Err(failure) => result_to_task_payload(err_json(&failure)),
+            };
+            store.finish(&task_id, payload);
+        });
     }
 
     /// Run the server over a duplex stream pair guarded by the
@@ -372,10 +487,16 @@ impl ServerHandler for SlipwayServer {
         let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_tasks()
             .build();
-        let mut extensions = ExtensionCapabilities::new();
+        // Merge the Apps extension into the extensions map
+        // `enable_tasks` produced — never replace the map,
+        // or the tasks entry is wiped (the fathom wiring's
+        // recorded lesson).
+        let extensions = capabilities
+            .extensions
+            .get_or_insert_with(ExtensionCapabilities::new);
         extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
-        capabilities.extensions = Some(extensions);
         info.capabilities = capabilities;
         info.server_info = server_info;
         info
@@ -443,7 +564,7 @@ impl ServerHandler for SlipwayServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = request
             .arguments
@@ -455,6 +576,20 @@ impl ServerHandler for SlipwayServer {
                 "arguments must be an object",
                 None,
             ));
+        }
+        // The one branch: a client that declared the Tasks
+        // extension on this request, calling the one
+        // task-capable tool, gets a task
+        // ([`SlipwayServer::call_build_as_task`]). Every
+        // other call — every tool, from every client that
+        // did not declare it — takes the synchronous path
+        // below, unchanged.
+        let tasks_negotiated = context
+            .meta
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if tasks_negotiated && crate::tasks::is_task_capable(request.name.as_ref()) {
+            return self.call_build_as_task(args);
         }
         if request.name.as_ref() == "slipway_drive_app" {
             let config = self.config.clone();
@@ -517,5 +652,54 @@ impl ServerHandler for SlipwayServer {
             ))
             .into()),
         }
+    }
+
+    /// `tasks/get` (SEP-2663): the task's current state and,
+    /// at a terminal state, its payload — the executed
+    /// call's wire result, the deadline error, or the bare
+    /// `cancelled` word. Unknown ids are refused.
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        match self.tasks.snapshot(&request.task_id) {
+            Some(detailed) => Ok(GetTaskResult::new(detailed)),
+            None => Err(McpError::invalid_params(
+                format!("unknown task: {}", request.task_id),
+                None,
+            )),
+        }
+    }
+
+    /// `tasks/update` (SEP-2663): slipway tasks never await
+    /// input — a build needs none — so an update is refused,
+    /// naming the task's actual state (the conformance
+    /// scenario-5 disposition; the call must never read as a
+    /// result delivery). Unknown ids are refused first.
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks
+            .update(&request.task_id)
+            .map_err(|message| McpError::invalid_params(message, None))
+    }
+
+    /// `tasks/cancel` (SEP-2663): cancel is idempotent — on
+    /// a live task it trips the flag the build's runner
+    /// observes (the tree is killed at the next checkpoint)
+    /// or lands a pre-execution task `cancelled` at once; on
+    /// a terminal task it is a no-op acknowledgement.
+    /// Unknown ids are refused.
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks
+            .cancel(&request.task_id)
+            .map_err(|message| McpError::invalid_params(message, None))
     }
 }

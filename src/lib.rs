@@ -18,4 +18,5 @@ pub mod receipt;
 pub mod release;
 pub mod server;
 pub mod signing;
+pub mod tasks;
 pub mod tools;
