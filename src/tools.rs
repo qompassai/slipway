@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -94,6 +96,32 @@ fn base_receipt(action: &str, project: &Project) -> Value {
         "result": "ok",
         "unsigned": true,
     })
+}
+
+/// The Tasks extension's hooks for the one task-capable
+/// tool (SEP-2663; see `crate::tasks`): the task's cancel
+/// flag, observed by the build's runner at its 50 ms
+/// checkpoint cadence, and a progress sink the runner feeds
+/// with a human line every few seconds (surfaced to polling
+/// clients as the task's `statusMessage`).
+pub struct BuildHooks {
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// Dispatch with hooks for the one task-capable tool;
+/// every other tool — and `slipway_build` through the
+/// plain [`dispatch`] — runs exactly as before.
+pub fn dispatch_hooked(
+    config: &Config,
+    name: &str,
+    args: &Value,
+    hooks: Option<&BuildHooks>,
+) -> ToolResult {
+    if name == "slipway_build" {
+        return build_hooked(config, args, hooks);
+    }
+    dispatch(config, name, args)
 }
 
 pub fn dispatch(config: &Config, name: &str, args: &Value) -> ToolResult {
@@ -275,6 +303,10 @@ fn certify_tool(config: &Config, args: &Value) -> ToolResult {
 }
 
 fn build(config: &Config, args: &Value) -> ToolResult {
+    build_hooked(config, args, None)
+}
+
+fn build_hooked(config: &Config, args: &Value, hooks: Option<&BuildHooks>) -> ToolResult {
     let project = project_of(config, args)?;
     if project.build_command.is_empty() {
         return Err(Failure::domain(
@@ -283,12 +315,58 @@ fn build(config: &Config, args: &Value) -> ToolResult {
         ));
     }
     let started = exec::now_rfc3339();
-    let outcome = exec::run(
-        &project.build_command,
-        Some(&project.root),
-        &project.build_env,
-        Duration::from_secs(exec::BUILD_TIMEOUT_SECS),
-    );
+    let outcome = match hooks {
+        Some(hooks) => {
+            let progress = |elapsed_ms: u128| {
+                (hooks.progress)(format!(
+                    "build {}: {}s elapsed",
+                    project.id,
+                    elapsed_ms / 1_000
+                ));
+            };
+            exec::run_cancellable(
+                &project.build_command,
+                Some(&project.root),
+                &project.build_env,
+                Duration::from_secs(exec::BUILD_TIMEOUT_SECS),
+                Some(&hooks.cancel),
+                Some(&progress),
+            )
+        }
+        None => exec::run(
+            &project.build_command,
+            Some(&project.root),
+            &project.build_env,
+            Duration::from_secs(exec::BUILD_TIMEOUT_SECS),
+        ),
+    };
+    if outcome.cancelled {
+        // A cancelled run is receipted like every other run
+        // (receipts are memory), with its own result word so
+        // the log — and any later eligibility read — can tell
+        // a client-cancelled build from a failed one.
+        let mut record = base_receipt("build", project);
+        record["started"] = json!(started);
+        record["command"] = json!(outcome.argv);
+        record["gates"] = json!([{
+            "gate": "build_exit",
+            "result": "fail",
+            "detail": format!(
+                "cancelled by the client via tasks/cancel after {} ms; the build tree was killed",
+                outcome.elapsed_ms
+            ),
+        }]);
+        record["result"] = json!("cancelled");
+        record["unsigned"] = json!(true);
+        receipt::append(&config.receipts_path(), record)?;
+        return Err(Failure::domain(
+            "build_cancelled",
+            format!(
+                "build of {} was cancelled by the client after {} ms",
+                project.id, outcome.elapsed_ms
+            ),
+        ));
+    }
     let mut record = base_receipt("build", project);
     record["started"] = json!(started);
     record["command"] = json!(outcome.argv);
