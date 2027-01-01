@@ -5,16 +5,16 @@
         "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
         "params": {
           "generatedFrom": {
-            "date": "2026-12-11",
-            "generator": "gunsmith 0.2.0",
-            "sourceCommit": "e0cdca3"
+            "date": "2027-01-01",
+            "generator": "gunsmith 0.17.0",
+            "sourceCommit": "b74ea51"
           },
           "implementation": "rmcp",
           "interface": "mcp",
           "invocation": {
             "args": [
               "--config",
-              "/opt/slipway/config/config.toml"
+              "/home/phaedrus/.config/slipway/config.toml"
             ],
             "command": "/opt/slipway/bin/slipway",
             "protocolEra": "2026-07-28",
@@ -41,6 +41,17 @@
         },
         "required": false,
         "uri": "https://qompass.ai/extensions/mcp-interface/v1"
+      },
+      {
+        "description": "This agent serves one MCP Apps surface: the certification dashboard, rendered at read time from the live server state and linked from the slipway_status tool via _meta.ui.resourceUri. Clients without the extension lose nothing; the tool's text result is identical either way.",
+        "params": {
+          "mimeTypes": [
+            "text/html;profile=mcp-app"
+          ],
+          "resourceUri": "ui://slipway/certification-dashboard"
+        },
+        "required": false,
+        "uri": "io.modelcontextprotocol/ui"
       }
     ],
     "pushNotifications": false,
